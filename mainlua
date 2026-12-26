@@ -1,0 +1,689 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+local lp = Players.LocalPlayer
+local guiParent = (gethui and gethui()) or lp:WaitForChild("PlayerGui")
+
+local REQUIRED_KEY = "42343"
+local KEY_LINK = "https://lootdest.org/s?5FMKPpzg"
+
+local function makeName(len)
+	local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	local out = table.create(len)
+	for i = 1, len do
+		local r = math.random(1, #chars)
+		out[i] = string.sub(chars, r, r)
+	end
+	return table.concat(out)
+end
+
+local function copyToClipboard(text)
+	local clipFn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+	if type(clipFn) == "function" then
+		local ok = pcall(clipFn, text)
+		if ok then
+			return true
+		end
+	end
+	return false
+end
+
+local function startEmoteScript()
+	local state = {
+		killed = false,
+		menuOpen = true,
+		menuKey = Enum.KeyCode.RightShift,
+		fakeCursorEnabled = true,
+		activeTrack = nil,
+		emotes = {},
+		connections = {}
+	}
+
+	local function bind(conn)
+		if conn then
+			table.insert(state.connections, conn)
+		end
+		return conn
+	end
+
+	local function normalizeAnimId(raw)
+		if not raw then return nil end
+		local s = tostring(raw):gsub("^%s+", ""):gsub("%s+$", "")
+		if s == "" then return nil end
+		if s:match("^rbxassetid://") or s:match("^rbxasset://") then
+			return s
+		end
+		local digits = s:match("(%d+)")
+		if digits and #digits >= 5 then
+			return "rbxassetid://" .. digits
+		end
+		return nil
+	end
+
+	local function getHumanoid()
+		local char = lp.Character
+		if not char then return nil end
+		return char:FindFirstChildOfClass("Humanoid")
+	end
+
+	local function stopCurrentEmote()
+		if state.activeTrack then
+			pcall(function()
+				state.activeTrack:Stop(0.15)
+				state.activeTrack:Destroy()
+			end)
+			state.activeTrack = nil
+		end
+	end
+
+	local function playEmoteById(animId, looped)
+		if state.killed then return false end
+		local formattedId = normalizeAnimId(animId)
+		if not formattedId then return false end
+
+		local hum = getHumanoid()
+		if not hum or hum.Health <= 0 then return false end
+
+		stopCurrentEmote()
+
+		local anim = Instance.new("Animation")
+		anim.AnimationId = formattedId
+
+		local ok, track = pcall(function()
+			local animator = hum:FindFirstChildOfClass("Animator")
+			if animator then
+				return animator:LoadAnimation(anim)
+			end
+			return hum:LoadAnimation(anim)
+		end)
+
+		pcall(function() anim:Destroy() end)
+
+		if ok and track then
+			state.activeTrack = track
+			pcall(function()
+				track.Priority = Enum.AnimationPriority.Action
+				track.Looped = (looped == true)
+				track:Play(0.15)
+			end)
+			return true
+		end
+
+		return false
+	end
+
+	local function scanGameEmotes()
+		local found = {}
+		local seenIds = {}
+
+		local function tryAdd(name, rawId)
+			local id = normalizeAnimId(rawId)
+			if not id or seenIds[id] then return end
+			seenIds[id] = true
+			local cleanName = tostring(name or "Emote"):gsub("%s+", " ")
+			if cleanName == "" then cleanName = "Emote" end
+			table.insert(found, {
+				name = cleanName,
+				id = id
+			})
+		end
+
+		local searchRoots = {
+			ReplicatedStorage,
+			lp:FindFirstChild("Backpack"),
+			lp.Character
+		}
+
+		for _, root in ipairs(searchRoots) do
+			if root then
+				for _, desc in ipairs(root:GetDescendants()) do
+					if desc:IsA("Animation") then
+						local n = desc.Name
+						local pName = desc.Parent and desc.Parent.Name or ""
+						if n:lower():find("emote") or n:lower():find("dance") or pName:lower():find("emote") or pName:lower():find("dance") then
+							tryAdd(n ~= "Animation" and n or pName, desc.AnimationId)
+						end
+					end
+
+					for _, attrName in ipairs({ "AnimationId", "AnimId", "EmoteId", "Id", "AssetId" }) do
+						local attrVal = desc:GetAttribute(attrName)
+						if attrVal ~= nil then
+							local dName = desc.Name
+							if dName:lower():find("emote") or dName:lower():find("dance") or attrName:lower():find("emote") then
+								tryAdd(dName, attrVal)
+							end
+						end
+					end
+
+					if desc:IsA("StringValue") or desc:IsA("IntValue") or desc:IsA("NumberValue") then
+						local n = desc.Name:lower()
+						if n:find("emote") or n:find("anim") or n:find("dance") then
+							tryAdd(desc.Name, desc.Value)
+						end
+					end
+				end
+			end
+		end
+
+		table.sort(found, function(a, b)
+			return a.name:lower() < b.name:lower()
+		end)
+
+		state.emotes = found
+		return found
+	end
+
+	local function bypassClientEmoteLocks()
+		local playerGui = lp:FindFirstChild("PlayerGui")
+		if not playerGui then return end
+
+		for _, desc in ipairs(playerGui:GetDescendants()) do
+			if desc:IsA("GuiObject") then
+				local n = desc.Name:lower()
+				if (n:find("lock") or n:find("locked") or n:find("buy") or n:find("purchase") or n:find("robux") or n:find("price"))
+					and (n:find("emote") or (desc.Parent and desc.Parent.Name:lower():find("emote"))) then
+					pcall(function()
+						desc.Visible = false
+						if desc:IsA("TextButton") or desc:IsA("ImageButton") then
+							desc.Active = false
+						end
+					end)
+				end
+			end
+		end
+	end
+
+	for _, old in ipairs(guiParent:GetChildren()) do
+		if old:IsA("ScreenGui") and old:GetAttribute("AFNEmoteMenuUI") == true then
+			old:Destroy()
+		end
+	end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "AFNEmoteMenu"
+	screenGui.ResetOnSpawn = false
+	screenGui.IgnoreGuiInset = true
+	screenGui.DisplayOrder = 1000
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui:SetAttribute("AFNEmoteMenuUI", true)
+	screenGui.Parent = guiParent
+
+	local mainFrame = Instance.new("Frame")
+	mainFrame.Size = UDim2.new(0, 340, 0, 420)
+	mainFrame.Position = UDim2.new(0.5, -170, 0.5, -210)
+	mainFrame.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Active = true
+	mainFrame.Draggable = true
+	mainFrame.Visible = state.menuOpen
+	mainFrame.ZIndex = 10
+	mainFrame.Parent = screenGui
+
+	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+
+	local stroke = Instance.new("UIStroke", mainFrame)
+	stroke.Color = Color3.fromRGB(32, 115, 235)
+	stroke.Thickness = 1.4
+
+	local topBar = Instance.new("Frame", mainFrame)
+	topBar.Size = UDim2.new(1, 0, 0, 40)
+	topBar.BackgroundColor3 = Color3.fromRGB(14, 22, 38)
+	topBar.BorderSizePixel = 0
+	topBar.ZIndex = 11
+	Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 12)
+
+	local titleLbl = Instance.new("TextLabel", topBar)
+	titleLbl.Size = UDim2.new(0.68, -14, 1, 0)
+	titleLbl.Position = UDim2.new(0, 14, 0, 0)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Text = "AFNexploits | Free Emotes"
+	titleLbl.TextColor3 = Color3.fromRGB(238, 245, 255)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.ZIndex = 12
+
+	local killBtn = Instance.new("TextButton", topBar)
+	killBtn.Size = UDim2.new(0, 74, 0, 24)
+	killBtn.Position = UDim2.new(1, -84, 0.5, -12)
+	killBtn.BackgroundColor3 = Color3.fromRGB(22, 68, 148)
+	killBtn.TextColor3 = Color3.fromRGB(240, 248, 255)
+	killBtn.Font = Enum.Font.GothamBold
+	killBtn.TextSize = 11
+	killBtn.Text = "KILL UI"
+	killBtn.BorderSizePixel = 0
+	killBtn.ZIndex = 12
+	Instance.new("UICorner", killBtn).CornerRadius = UDim.new(0, 6)
+
+	local customRow = Instance.new("Frame", mainFrame)
+	customRow.Size = UDim2.new(1, -20, 0, 34)
+	customRow.Position = UDim2.new(0, 10, 0, 48)
+	customRow.BackgroundColor3 = Color3.fromRGB(15, 22, 35)
+	customRow.BorderSizePixel = 0
+	customRow.ZIndex = 11
+	Instance.new("UICorner", customRow).CornerRadius = UDim.new(0, 8)
+
+	local idBox = Instance.new("TextBox", customRow)
+	idBox.Size = UDim2.new(0.64, -10, 1, -8)
+	idBox.Position = UDim2.new(0, 6, 0, 4)
+	idBox.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
+	idBox.TextColor3 = Color3.fromRGB(245, 250, 255)
+	idBox.PlaceholderText = "Animation ID gir..."
+	idBox.PlaceholderColor3 = Color3.fromRGB(120, 145, 180)
+	idBox.Text = ""
+	idBox.Font = Enum.Font.GothamBold
+	idBox.TextSize = 11
+	idBox.ClearTextOnFocus = false
+	idBox.BorderSizePixel = 0
+	idBox.ZIndex = 12
+	Instance.new("UICorner", idBox).CornerRadius = UDim.new(0, 6)
+
+	local playIdBtn = Instance.new("TextButton", customRow)
+	playIdBtn.Size = UDim2.new(0.34, -6, 1, -8)
+	playIdBtn.Position = UDim2.new(0.66, 0, 0, 4)
+	playIdBtn.BackgroundColor3 = Color3.fromRGB(32, 115, 235)
+	playIdBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
+	playIdBtn.Font = Enum.Font.GothamBold
+	playIdBtn.TextSize = 11
+	playIdBtn.Text = "PLAY ID"
+	playIdBtn.BorderSizePixel = 0
+	playIdBtn.ZIndex = 12
+	Instance.new("UICorner", playIdBtn).CornerRadius = UDim.new(0, 6)
+
+	local actionRow = Instance.new("Frame", mainFrame)
+	actionRow.Size = UDim2.new(1, -20, 0, 32)
+	actionRow.Position = UDim2.new(0, 10, 0, 88)
+	actionRow.BackgroundTransparency = 1
+	actionRow.ZIndex = 11
+
+	local scanBtn = Instance.new("TextButton", actionRow)
+	scanBtn.Size = UDim2.new(0.33, -4, 1, 0)
+	scanBtn.Position = UDim2.new(0, 0, 0, 0)
+	scanBtn.BackgroundColor3 = Color3.fromRGB(22, 68, 148)
+	scanBtn.TextColor3 = Color3.fromRGB(240, 248, 255)
+	scanBtn.Font = Enum.Font.GothamBold
+	scanBtn.TextSize = 10
+	scanBtn.Text = "SCAN"
+	scanBtn.BorderSizePixel = 0
+	scanBtn.ZIndex = 12
+	Instance.new("UICorner", scanBtn).CornerRadius = UDim.new(0, 7)
+
+	local stopBtn = Instance.new("TextButton", actionRow)
+	stopBtn.Size = UDim2.new(0.33, -4, 1, 0)
+	stopBtn.Position = UDim2.new(0.335, 0, 0, 0)
+	stopBtn.BackgroundColor3 = Color3.fromRGB(18, 28, 46)
+	stopBtn.TextColor3 = Color3.fromRGB(225, 238, 255)
+	stopBtn.Font = Enum.Font.GothamBold
+	stopBtn.TextSize = 10
+	stopBtn.Text = "STOP"
+	stopBtn.BorderSizePixel = 0
+	stopBtn.ZIndex = 12
+	Instance.new("UICorner", stopBtn).CornerRadius = UDim.new(0, 7)
+
+	local cursorToggleBtn = Instance.new("TextButton", actionRow)
+	cursorToggleBtn.Size = UDim2.new(0.33, -4, 1, 0)
+	cursorToggleBtn.Position = UDim2.new(0.67, 0, 0, 0)
+	cursorToggleBtn.BackgroundColor3 = Color3.fromRGB(32, 115, 235)
+	cursorToggleBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
+	cursorToggleBtn.Font = Enum.Font.GothamBold
+	cursorToggleBtn.TextSize = 10
+	cursorToggleBtn.Text = "CURSOR: ON"
+	cursorToggleBtn.BorderSizePixel = 0
+	cursorToggleBtn.ZIndex = 12
+	Instance.new("UICorner", cursorToggleBtn).CornerRadius = UDim.new(0, 7)
+
+	local scroll = Instance.new("ScrollingFrame", mainFrame)
+	scroll.Size = UDim2.new(1, -20, 1, -154)
+	scroll.Position = UDim2.new(0, 10, 0, 126)
+	scroll.BackgroundColor3 = Color3.fromRGB(12, 17, 27)
+	scroll.BorderSizePixel = 0
+	scroll.ScrollBarThickness = 4
+	scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	scroll.ZIndex = 11
+	Instance.new("UICorner", scroll).CornerRadius = UDim.new(0, 8)
+
+	local scrollLayout = Instance.new("UIListLayout", scroll)
+	scrollLayout.Padding = UDim.new(0, 5)
+	scrollLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+	local scrollPad = Instance.new("UIPadding", scroll)
+	scrollPad.PaddingTop = UDim.new(0, 6)
+	scrollPad.PaddingBottom = UDim.new(0, 6)
+	scrollPad.PaddingLeft = UDim.new(0, 6)
+	scrollPad.PaddingRight = UDim.new(0, 6)
+
+	local statusLbl = Instance.new("TextLabel", mainFrame)
+	statusLbl.Size = UDim2.new(1, -20, 0, 20)
+	statusLbl.Position = UDim2.new(0, 10, 1, -24)
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Text = "RightShift : Menu  •  Client Emote Player"
+	statusLbl.TextColor3 = Color3.fromRGB(85, 170, 255)
+	statusLbl.Font = Enum.Font.GothamBold
+	statusLbl.TextSize = 11
+	statusLbl.ZIndex = 12
+
+	-- Taklit Mouse Imleci (Fake Cursor)
+	local fakeCursor = Instance.new("Frame")
+	fakeCursor.Name = "AFNFakeCursor"
+	fakeCursor.Size = UDim2.fromOffset(22, 22)
+	fakeCursor.BackgroundTransparency = 1
+	fakeCursor.BorderSizePixel = 0
+	fakeCursor.Active = false
+	fakeCursor.Visible = state.fakeCursorEnabled and state.menuOpen
+	fakeCursor.ZIndex = 2000
+	fakeCursor.Parent = screenGui
+
+	local cursorRing = Instance.new("Frame", fakeCursor)
+	cursorRing.Size = UDim2.fromScale(1, 1)
+	cursorRing.BackgroundColor3 = Color3.fromRGB(56, 152, 255)
+	cursorRing.BackgroundTransparency = 0.25
+	cursorRing.BorderSizePixel = 0
+	cursorRing.Active = false
+	cursorRing.ZIndex = 2001
+	Instance.new("UICorner", cursorRing).CornerRadius = UDim.new(1, 0)
+
+	local cursorStroke = Instance.new("UIStroke", cursorRing)
+	cursorStroke.Color = Color3.fromRGB(240, 248, 255)
+	cursorStroke.Thickness = 2
+
+	local cursorCore = Instance.new("Frame", fakeCursor)
+	cursorCore.Size = UDim2.fromOffset(6, 6)
+	cursorCore.Position = UDim2.new(0.5, -3, 0.5, -3)
+	cursorCore.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	cursorCore.BorderSizePixel = 0
+	cursorCore.Active = false
+	cursorCore.ZIndex = 2002
+	Instance.new("UICorner", cursorCore).CornerRadius = UDim.new(1, 0)
+
+	local cursorPos = UserInputService:GetMouseLocation()
+
+	local function pulseFakeCursor()
+		if state.killed or not state.fakeCursorEnabled then return end
+		fakeCursor.Size = UDim2.fromOffset(16, 16)
+		cursorRing.BackgroundTransparency = 0.05
+		TweenService:Create(fakeCursor, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Size = UDim2.fromOffset(22, 22)
+		}):Play()
+		TweenService:Create(cursorRing, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			BackgroundTransparency = 0.25
+		}):Play()
+	end
+
+	local function refreshCursorButton()
+		cursorToggleBtn.Text = state.fakeCursorEnabled and "CURSOR: ON" or "CURSOR: OFF"
+		cursorToggleBtn.BackgroundColor3 = state.fakeCursorEnabled and Color3.fromRGB(32, 115, 235) or Color3.fromRGB(24, 32, 48)
+		fakeCursor.Visible = (not state.killed) and state.menuOpen and state.fakeCursorEnabled
+	end
+
+	local function rebuildEmoteButtons()
+		for _, child in ipairs(scroll:GetChildren()) do
+			if child:IsA("TextButton") or child:IsA("TextLabel") then
+				child:Destroy()
+			end
+		end
+
+		if #state.emotes == 0 then
+			local emptyLbl = Instance.new("TextLabel", scroll)
+			emptyLbl.Size = UDim2.new(1, 0, 0, 40)
+			emptyLbl.BackgroundTransparency = 1
+			emptyLbl.Text = "Emote bulunamadi. ID girip PLAY ID'ye bas."
+			emptyLbl.TextColor3 = Color3.fromRGB(150, 175, 210)
+			emptyLbl.Font = Enum.Font.Gotham
+			emptyLbl.TextSize = 11
+			emptyLbl.TextWrapped = true
+			emptyLbl.ZIndex = 12
+			scroll.CanvasSize = UDim2.new(0, 0, 0, 48)
+			return
+		end
+
+		for i, item in ipairs(state.emotes) do
+			local btn = Instance.new("TextButton", scroll)
+			btn.Size = UDim2.new(1, 0, 0, 32)
+			btn.BackgroundColor3 = Color3.fromRGB(18, 27, 44)
+			btn.TextColor3 = Color3.fromRGB(238, 245, 255)
+			btn.Font = Enum.Font.GothamBold
+			btn.TextSize = 11
+			btn.Text = string.format("%d. %s", i, item.name)
+			btn.BorderSizePixel = 0
+			btn.LayoutOrder = i
+			btn.ZIndex = 12
+			Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+			bind(btn.MouseButton1Click:Connect(function()
+				if state.killed then return end
+				local ok = playEmoteById(item.id, true)
+				statusLbl.Text = ok and ("Oynatiliyor: " .. item.name) or "Oynatilamadi!"
+			end))
+		end
+
+		task.defer(function()
+			scroll.CanvasSize = UDim2.new(0, 0, 0, scrollLayout.AbsoluteContentSize.Y + 14)
+		end)
+	end
+
+	local function refreshAll()
+		scanGameEmotes()
+		bypassClientEmoteLocks()
+		rebuildEmoteButtons()
+		statusLbl.Text = string.format("Bulunan Emote: %d  •  RightShift: Menu", #state.emotes)
+	end
+
+	bind(playIdBtn.MouseButton1Click:Connect(function()
+		if state.killed then return end
+		local ok = playEmoteById(idBox.Text, true)
+		statusLbl.Text = ok and "Ozel Emote oynatiliyor!" or "Gecersiz Animation ID!"
+	end))
+
+	bind(scanBtn.MouseButton1Click:Connect(function()
+		if state.killed then return end
+		refreshAll()
+	end))
+
+	bind(stopBtn.MouseButton1Click:Connect(function()
+		if state.killed then return end
+		stopCurrentEmote()
+		statusLbl.Text = "Emote durduruldu."
+	end))
+
+	bind(cursorToggleBtn.MouseButton1Click:Connect(function()
+		if state.killed then return end
+		state.fakeCursorEnabled = not state.fakeCursorEnabled
+		refreshCursorButton()
+	end))
+
+	local function killScript()
+		if state.killed then return end
+		state.killed = true
+		stopCurrentEmote()
+
+		for _, conn in ipairs(state.connections) do
+			pcall(function() conn:Disconnect() end)
+		end
+		table.clear(state.connections)
+
+		if screenGui and screenGui.Parent then
+			pcall(function() screenGui:Destroy() end)
+		end
+	end
+
+	bind(killBtn.MouseButton1Click:Connect(killScript))
+
+	bind(UserInputService.InputBegan:Connect(function(input, gp)
+		if state.killed then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			pulseFakeCursor()
+		end
+		if gp then return end
+		if input.KeyCode == state.menuKey then
+			state.menuOpen = not state.menuOpen
+			mainFrame.Visible = state.menuOpen
+			refreshCursorButton()
+		end
+	end))
+
+	local lastScan = os.clock()
+	bind(RunService.RenderStepped:Connect(function(dt)
+		if state.killed then return end
+
+		if state.fakeCursorEnabled and state.menuOpen then
+			local targetPos = UserInputService:GetMouseLocation()
+			local alpha = math.clamp((dt or 0.016) * 28, 0.15, 1)
+			cursorPos = cursorPos:Lerp(targetPos, alpha)
+			local halfW = fakeCursor.AbsoluteSize.X * 0.5
+			local halfH = fakeCursor.AbsoluteSize.Y * 0.5
+			fakeCursor.Position = UDim2.fromOffset(cursorPos.X - halfW, cursorPos.Y - halfH)
+			fakeCursor.Visible = true
+		else
+			fakeCursor.Visible = false
+		end
+
+		if (os.clock() - lastScan) >= 5 then
+			lastScan = os.clock()
+			bypassClientEmoteLocks()
+		end
+	end))
+
+	refreshCursorButton()
+	refreshAll()
+end
+
+-- Key Gate UI
+for _, old in ipairs(guiParent:GetChildren()) do
+	if old:IsA("ScreenGui") and old:GetAttribute("AFNEmoteKeyUI") == true then
+		old:Destroy()
+	end
+end
+
+local keyGui = Instance.new("ScreenGui")
+keyGui.Name = makeName(14)
+keyGui.ResetOnSpawn = false
+keyGui.IgnoreGuiInset = true
+keyGui.DisplayOrder = 1000
+keyGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+keyGui:SetAttribute("AFNEmoteKeyUI", true)
+keyGui.Parent = guiParent
+
+local keyFrame = Instance.new("Frame", keyGui)
+keyFrame.Size = UDim2.new(0, 360, 0, 225)
+keyFrame.Position = UDim2.new(0.5, -180, 0.5, -112)
+keyFrame.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
+keyFrame.BorderSizePixel = 0
+keyFrame.Active = true
+keyFrame.Draggable = true
+Instance.new("UICorner", keyFrame).CornerRadius = UDim.new(0, 12)
+
+local keyStroke = Instance.new("UIStroke", keyFrame)
+keyStroke.Color = Color3.fromRGB(32, 115, 235)
+keyStroke.Thickness = 1.4
+
+local keyTitle = Instance.new("TextLabel", keyFrame)
+keyTitle.Size = UDim2.new(1, -24, 0, 34)
+keyTitle.Position = UDim2.new(0, 12, 0, 10)
+keyTitle.BackgroundTransparency = 1
+keyTitle.Text = "AFNexploits | LootLabs Key"
+keyTitle.TextColor3 = Color3.fromRGB(238, 245, 255)
+keyTitle.Font = Enum.Font.GothamBold
+keyTitle.TextSize = 15
+keyTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+local keyInfo = Instance.new("TextLabel", keyFrame)
+keyInfo.Size = UDim2.new(1, -24, 0, 20)
+keyInfo.Position = UDim2.new(0, 12, 0, 42)
+keyInfo.BackgroundTransparency = 1
+keyInfo.Text = "Get Key: LootLabs"
+keyInfo.TextColor3 = Color3.fromRGB(92, 175, 255)
+keyInfo.Font = Enum.Font.GothamBold
+keyInfo.TextSize = 11
+keyInfo.TextXAlignment = Enum.TextXAlignment.Left
+
+local keyBox = Instance.new("TextBox", keyFrame)
+keyBox.Size = UDim2.new(1, -24, 0, 38)
+keyBox.Position = UDim2.new(0, 12, 0, 72)
+keyBox.BackgroundColor3 = Color3.fromRGB(15, 23, 38)
+keyBox.TextColor3 = Color3.fromRGB(245, 250, 255)
+keyBox.PlaceholderText = "Enter your key..."
+keyBox.PlaceholderColor3 = Color3.fromRGB(120, 145, 180)
+keyBox.Text = ""
+keyBox.ClearTextOnFocus = false
+keyBox.Font = Enum.Font.GothamBold
+keyBox.TextSize = 13
+keyBox.BorderSizePixel = 0
+Instance.new("UICorner", keyBox).CornerRadius = UDim.new(0, 8)
+
+local statusText = Instance.new("TextLabel", keyFrame)
+statusText.Size = UDim2.new(1, -24, 0, 18)
+statusText.Position = UDim2.new(0, 12, 0, 116)
+statusText.BackgroundTransparency = 1
+statusText.Text = "Click GET KEY to copy LootLabs link"
+statusText.TextColor3 = Color3.fromRGB(150, 178, 214)
+statusText.Font = Enum.Font.Gotham
+statusText.TextSize = 11
+statusText.TextXAlignment = Enum.TextXAlignment.Left
+
+local checkBtn = Instance.new("TextButton", keyFrame)
+checkBtn.Size = UDim2.new(0.34, -10, 0, 34)
+checkBtn.Position = UDim2.new(0, 12, 1, -46)
+checkBtn.BackgroundColor3 = Color3.fromRGB(32, 115, 235)
+checkBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
+checkBtn.Font = Enum.Font.GothamBold
+checkBtn.TextSize = 11
+checkBtn.Text = "CHECK KEY"
+checkBtn.BorderSizePixel = 0
+Instance.new("UICorner", checkBtn).CornerRadius = UDim.new(0, 8)
+
+local getKeyBtn = Instance.new("TextButton", keyFrame)
+getKeyBtn.Size = UDim2.new(0.34, -8, 0, 34)
+getKeyBtn.Position = UDim2.new(0.34, 2, 1, -46)
+getKeyBtn.BackgroundColor3 = Color3.fromRGB(20, 58, 124)
+getKeyBtn.TextColor3 = Color3.fromRGB(240, 248, 255)
+getKeyBtn.Font = Enum.Font.GothamBold
+getKeyBtn.TextSize = 11
+getKeyBtn.Text = "GET KEY"
+getKeyBtn.BorderSizePixel = 0
+Instance.new("UICorner", getKeyBtn).CornerRadius = UDim.new(0, 8)
+
+local closeBtn = Instance.new("TextButton", keyFrame)
+closeBtn.Size = UDim2.new(0.30, -10, 0, 34)
+closeBtn.Position = UDim2.new(0.68, 4, 1, -46)
+closeBtn.BackgroundColor3 = Color3.fromRGB(18, 28, 46)
+closeBtn.TextColor3 = Color3.fromRGB(215, 230, 250)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 11
+closeBtn.Text = "CLOSE"
+closeBtn.BorderSizePixel = 0
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+
+getKeyBtn.MouseButton1Click:Connect(function()
+	local copied = copyToClipboard(KEY_LINK)
+	if copied then
+		statusText.Text = "Link copied! Open in browser to get key"
+		statusText.TextColor3 = Color3.fromRGB(92, 175, 255)
+	else
+		statusText.Text = KEY_LINK
+		statusText.TextColor3 = Color3.fromRGB(235, 195, 95)
+	end
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+	keyGui:Destroy()
+end)
+
+checkBtn.MouseButton1Click:Connect(function()
+	local typed = string.lower((keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")))
+	if typed == string.lower(REQUIRED_KEY) then
+		statusText.Text = "Key accepted! Loading menu..."
+		statusText.TextColor3 = Color3.fromRGB(95, 225, 155)
+		task.delay(0.25, function()
+			if keyGui and keyGui.Parent then
+				keyGui:Destroy()
+			end
+			startEmoteScript()
+		end)
+	else
+		statusText.Text = "Invalid key! Get it from LootLabs first."
+		statusText.TextColor3 = Color3.fromRGB(255, 105, 115)
+	end
+end)
